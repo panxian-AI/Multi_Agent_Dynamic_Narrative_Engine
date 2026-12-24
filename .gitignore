@@ -7,7 +7,7 @@ venv/
 .mypy_cache/
 .ruff_cache/
 runtime/
-models/
+/models/
 dist/
 build/
 *.egg-info/
