@@ -11,7 +11,7 @@ import typer
 
 from .config import Settings
 from .engine.context_store import ContextStore
-from .engine.orchestrator import Orchestrator
+from .engine.orchestrator import Orchestrator, legacy_db_path, saves_root
 from .engine.run_log import RunLogEntry
 from .exceptions import MADNEError
 from .hf_env import DEFAULT_HF_MIRROR
@@ -37,7 +37,7 @@ from .models import (
     NPCProfile,
     PlayerInput,
 )
-from .storage import SessionDatabase
+from .storage import SessionSaveStore
 
 app = typer.Typer(
     add_completion=False,
@@ -68,6 +68,11 @@ def _build_settings(
     if img_backend:
         overrides["img_backend"] = img_backend
     return replace(settings, **overrides)
+
+
+def saves_for(settings: Settings) -> SessionSaveStore:
+    """按配置定位存档目录（一会话一存档），必要时拆分旧单库。"""
+    return SessionSaveStore.open(saves_root(settings), legacy_db_path(settings))
 
 
 def _display_path(path: Path, data_dir: Path) -> str:
@@ -206,9 +211,29 @@ def run(
             current_input = f"我选择：{player_choice}。请继续推进剧情。"
 
     typer.echo(
-        f"Session: {session} | Database: "
-        f"{settings.db_path or settings.data_dir / 'madne.db'}"
+        f"Session: {session} | Save: {orchestrator.database.path_for(session)}"
     )
+
+
+@app.command()
+def saves(
+    data_dir: str = typer.Option("runtime", "--data-dir", help="运行数据目录"),
+) -> None:
+    """列出所有会话存档（一会话一个 .db 文件）。"""
+    settings = _build_settings(data_dir)
+    store = saves_for(settings)
+    items = store.list_sessions()
+    if not items:
+        typer.echo(f"{store.root} 下暂无会话存档")
+        return
+    typer.echo(f"存档目录：{store.root}（共 {len(items)} 个会话）")
+    for item in items:
+        session_id = str(item.get("session_id", ""))
+        typer.echo(
+            f"  {session_id:<32} 回合 {int(item.get('cycle', 0)):>3}  "
+            f"更新 {item.get('updated_at', '')}  "
+            f"-> {store.path_for(session_id).name}"
+        )
 
 
 @app.command()
@@ -270,9 +295,7 @@ def image(
     """为会话最近一回合重新生成插图（不调用叙事 LLM）。"""
     settings = _build_settings(data_dir, img_backend=img_backend)
     session_dir = settings.data_dir / "sessions" / session
-    database = SessionDatabase(
-        settings.db_path or settings.data_dir / "madne.db"
-    )
+    database = saves_for(settings)
     database.import_legacy_session(session, session_dir)
     ctx: ContextStore | None = None
     for cycle in reversed(database.context_cycles(session)):
@@ -441,17 +464,11 @@ def health(
             **client.health(),
         },
         "storage": {
-            "backend": "sqlite",
+            "backend": "sqlite-per-session",
             "data_dir": str(settings.data_dir),
-            "database": str(
-                settings.db_path or settings.data_dir / "madne.db"
-            ),
+            "saves_dir": str(saves_root(settings)),
             "exists": settings.data_dir.exists(),
-            "sessions": len(
-                SessionDatabase(
-                    settings.db_path or settings.data_dir / "madne.db"
-                ).list_sessions()
-            ),
+            "sessions": len(saves_for(settings).list_sessions()),
         },
     }
     typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))

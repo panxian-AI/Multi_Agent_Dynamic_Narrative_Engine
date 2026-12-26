@@ -54,11 +54,32 @@ from ..models import (
 )
 from ..npc import NPCSystem
 from ..output import OutputAdapter
-from ..storage import SessionDatabase
+from ..storage import SessionSaveStore
 from .choice_cache import ChoiceCacheStore
 from .context_store import ContextStore
 from .plan_runtime import PlanRuntime
 from .run_log import RunLog, RunLogEntry
+
+
+def legacy_db_path(settings: Settings) -> Path | None:
+    """旧版单文件数据库位置（用于一次性拆分迁移）。"""
+    if settings.db_path is not None:
+        path = Path(settings.db_path)
+        if path.suffix.lower() == ".db" and path.exists():
+            return path
+        return None
+    candidate = Path(settings.data_dir) / "madne.db"
+    return candidate if candidate.exists() else None
+
+
+def saves_root(settings: Settings) -> Path:
+    """一会话一存档的目录：``<data_dir>/saves``，指定 db_path 时同目录派生。"""
+    if settings.db_path is not None:
+        root = Path(settings.db_path)
+        if root.suffix.lower() == ".db":
+            return root.parent / f"{root.stem}-saves"
+        return root if root.suffix == "" else root.parent / "saves"
+    return Path(settings.data_dir) / "saves"
 
 
 @dataclass(slots=True)
@@ -109,10 +130,9 @@ class Orchestrator:
         )
 
         self._runtimes: dict[str, SessionRuntime] = {}
-        db_path = self.settings.db_path or (
-            self.settings.data_dir / "madne.db"
+        self.database = SessionSaveStore.open(
+            saves_root(self.settings), legacy_db_path(self.settings)
         )
-        self.database = SessionDatabase(db_path)
 
     # ------------------------------------------------------------------ 公共入口
     def run_cycle(
@@ -1192,7 +1212,7 @@ class Orchestrator:
         plan = ctx.get("plan")
         mode = plan.mode if isinstance(plan, TaskPlan) else ""
         self.database.save_context(ctx.snapshot(), plan_mode=mode)
-        return self.database.path
+        return self.database.path_for(runtime.session_id)
 
     def _log(
         self,

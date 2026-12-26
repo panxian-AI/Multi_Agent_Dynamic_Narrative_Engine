@@ -6,7 +6,7 @@ from madne.engine.context_store import ContextStore
 from madne.engine.orchestrator import Orchestrator
 from madne.llm import MockLLMClient
 from madne.models import ChoiceCache, GameOutput, PlayerInput, StoryFramework
-from madne.storage import SessionDatabase
+from madne.storage import SessionDatabase, SessionSaveStore
 
 
 CYBERPUNK_INPUT = "我想要一个赛博朋克世界里，关于记忆买卖的侦探故事"
@@ -22,8 +22,9 @@ def make_settings(tmp_path: Path, compress_every: int = 2) -> Settings:
     )
 
 
-def database_for(tmp_path: Path) -> SessionDatabase:
-    return SessionDatabase(tmp_path / "madne.db")
+def database_for(tmp_path: Path) -> SessionSaveStore:
+    """一会话一存档：引擎写在 <data_dir>/saves/<session>.db。"""
+    return SessionSaveStore(tmp_path / "saves")
 
 
 def read_runlog(tmp_path: Path, session: str) -> list[dict]:
@@ -481,3 +482,147 @@ def test_resume_from_partial_context(tmp_path: Path):
     ]
     assert len(filler_success) == 2, "恢复后应重新执行未完成的 Filler"
     assert len(framework_success) == 1, "已完成的 Framework 不应重复执行"
+
+
+def test_one_save_file_per_session(tmp_path: Path):
+    """一会话一存档：不同会话各自落盘，互不干扰。"""
+    llm = MockLLMClient()
+    orchestrator = Orchestrator(llm=llm, settings=make_settings(tmp_path))
+
+    orchestrator.run_cycle(
+        PlayerInput(text=CYBERPUNK_INPUT, session_id="save-a")
+    )
+    orchestrator.run_cycle(
+        PlayerInput(text=CYBERPUNK_INPUT, session_id="save-b")
+    )
+
+    saves_dir = tmp_path / "saves"
+    files = sorted(path.name for path in saves_dir.glob("*.db"))
+    assert files == ["save-a.db", "save-b.db"]
+
+    # 两个存档各自只有自己的会话，不会串数据
+    store = database_for(tmp_path)
+    assert store.session_exists("save-a")
+    assert store.session_exists("save-b")
+    assert store.archive_for("save-a").load_run_log("save-b") == []
+    assert store.archive_for("save-a").list_sessions()[0]["session_id"] == "save-a"
+
+    # 删除一个存档不影响另一个
+    assert store.delete_session("save-a") is True
+    assert not store.session_exists("save-a")
+    assert store.session_exists("save-b")
+    assert store.archive_for("save-b").load_latest_context("save-b") is not None
+
+
+def test_legacy_single_database_splits_per_session(tmp_path: Path):
+    """旧的单库 madne.db 会按会话拆成独立存档，且只迁一次。"""
+    legacy = tmp_path / "madne.db"
+    database = SessionDatabase(legacy)
+    for session_id in ("old-a", "old-b"):
+        database.save_context(
+            {
+                "format_version": 1,
+                "session_id": session_id,
+                "cycle": 1,
+                "completed_steps": [],
+                "warnings": [],
+                "data": {},
+            }
+        )
+        database.save_run_log(
+            session_id,
+            {
+                "cycle": 1,
+                "step_id": "01_world",
+                "agent": "world",
+                "status": "success",
+                "timestamp": "2026-01-01T00:00:00+00:00",
+            },
+        )
+
+    store = SessionSaveStore(tmp_path / "saves")
+    migrated = store.split_legacy_database(legacy)
+    assert sorted(migrated) == ["old-a", "old-b"]
+    assert sorted(path.name for path in (tmp_path / "saves").glob("*.db")) == [
+        "old-a.db",
+        "old-b.db",
+    ]
+    assert store.load_run_log("old-a")[0]["agent"] == "world"
+    assert store.load_latest_context("old-b")["cycle"] == 1
+
+    # 迁移标记生效后不再重复拆（即使某个存档被删掉）
+    store.delete_session("old-a")
+    assert store.split_legacy_database(legacy) == []
+    assert not store.session_exists("old-a")
+
+
+def test_one_save_file_per_session(tmp_path: Path):
+    """一会话一存档：不同会话各自落盘，互不干扰。"""
+    llm = MockLLMClient()
+    orchestrator = Orchestrator(llm=llm, settings=make_settings(tmp_path))
+
+    orchestrator.run_cycle(
+        PlayerInput(text=CYBERPUNK_INPUT, session_id="save-a")
+    )
+    orchestrator.run_cycle(
+        PlayerInput(text=CYBERPUNK_INPUT, session_id="save-b")
+    )
+
+    saves_dir = tmp_path / "saves"
+    files = sorted(path.name for path in saves_dir.glob("*.db"))
+    assert files == ["save-a.db", "save-b.db"]
+
+    # 两个存档各自只有自己的会话，不会串数据
+    store = database_for(tmp_path)
+    assert store.session_exists("save-a")
+    assert store.session_exists("save-b")
+    assert store.archive_for("save-a").load_run_log("save-b") == []
+    assert store.archive_for("save-a").list_sessions()[0]["session_id"] == "save-a"
+
+    # 删除一个存档不影响另一个
+    assert store.delete_session("save-a") is True
+    assert not store.session_exists("save-a")
+    assert store.session_exists("save-b")
+    assert store.archive_for("save-b").load_latest_context("save-b") is not None
+
+
+def test_legacy_single_database_splits_per_session(tmp_path: Path):
+    """旧的单库 madne.db 会按会话拆成独立存档，且只迁一次。"""
+    legacy = tmp_path / "madne.db"
+    database = SessionDatabase(legacy)
+    for session_id in ("old-a", "old-b"):
+        database.save_context(
+            {
+                "format_version": 1,
+                "session_id": session_id,
+                "cycle": 1,
+                "completed_steps": [],
+                "warnings": [],
+                "data": {},
+            }
+        )
+        database.save_run_log(
+            session_id,
+            {
+                "cycle": 1,
+                "step_id": "01_world",
+                "agent": "world",
+                "status": "success",
+                "timestamp": "2026-01-01T00:00:00+00:00",
+            },
+        )
+
+    store = SessionSaveStore(tmp_path / "saves")
+    migrated = store.split_legacy_database(legacy)
+    assert sorted(migrated) == ["old-a", "old-b"]
+    assert sorted(path.name for path in (tmp_path / "saves").glob("*.db")) == [
+        "old-a.db",
+        "old-b.db",
+    ]
+    assert store.load_run_log("old-a")[0]["agent"] == "world"
+    assert store.load_latest_context("old-b")["cycle"] == 1
+
+    # 迁移标记生效后不再重复拆（即使某个存档被删掉）
+    store.delete_session("old-a")
+    assert store.split_legacy_database(legacy) == []
+    assert not store.session_exists("old-a")

@@ -49,7 +49,7 @@ class ChoiceCacheStore:
             self.database.save_choice_cache(
                 self.session_id, cache.model_dump(mode="json")
             )
-            return self.database.path
+            return self.database.path_for(self.session_id)
         self.session_dir.mkdir(parents=True, exist_ok=True)
         self.path.write_text(
             cache.model_dump_json(indent=2),

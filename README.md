@@ -274,7 +274,7 @@ IMG_API_STREAM=0
 - `IMG_CONSISTENCY_MODE=self_attn`：固定 session seed + 稳定角色外观提示；
 - `IMG_CONSISTENCY_MODE=id_injection`：在 NPC 档案中设置 `reference_image`
   （相对数据目录或绝对路径）后，用参考图注入身份。桌面 / CLI 会话的档案位于
-  SQLite 的 `npcs` 表（`<data_dir>/madne.db`），例如：
+  该会话的独立存档 `<data_dir>/saves/<session_id>.db` 的 `npcs` 表，例如：
   `"reference_image": "characters/npc_linmo.png"`；
 - `IMG_METRICS=1` 时本地计算 CLIP-I / DINO（需 `open_clip` / DINOv2），
   结果写入 `illustration.metrics`，用于验收 CLIP-I ≥ 0.75、DINO ≥ 0.65。
@@ -340,7 +340,8 @@ python -m madne run --mock -i "..." --no-illustrate
 - “预取两层选项”默认开启；“预取选项”页可查看当前每个分支未来两层的行动选项。
 - “运行日志”显示每个步骤的成功 / 审查驳回 / 重试 / 降级 / 预取状态；
   “完整 JSON”页可直接查看游戏引擎数据，选项后保留风险等级提示。
-- 所有记忆、RunLog、NPC、选项缓存与输出默认写入 `dist\runtime\madne.db`；
+- 所有记忆、RunLog、NPC、选项缓存与输出默认写入各自会话的独立存档
+  `dist\runtime\saves\<session>.db`（一个会话一个文件）；
   插图与导出的 `output.json` 仍保存在 `dist\runtime\sessions\<session>\`。
 
 ### 分发给测试者
@@ -439,6 +440,7 @@ madne/
 │   ├── run_log.py            # 结构化运行日志
 │   └── orchestrator.py       # 调度 / 审查点 / 回退 / 续跑 / 预取
 ├── storage/database.py       # SQLite 持久化（上下文/日志/记忆/NPC/缓存/输出）
+├── storage/saves.py          # 一会话一存档：按 session 分派独立 .db 文件
 ├── npc/system.py             # M9 角色池 + 规则驱动的 traits 演变
 ├── memory/system.py          # M10 完整记忆 + 压缩记忆合并
 ├── image/                    # 图像生成子系统
@@ -488,7 +490,7 @@ flowchart TD
     O --> P[ChoiceCacheAI 预取两层选项]
 ```
 
-- 每个步骤的成功/失败/重试/降级都写入 SQLite 的 `run_log` 表（`madne.db`）。
+- 每个步骤的成功/失败/重试/降级都写入该会话存档的 `run_log` 表。
 - 每完成一步把 `ContextStore` 快照写入 `contexts` 表；`resume` 会跳过已完成步骤继续执行。
 - Guardian 驳回时，`suggested_fix + issues` 回灌给生成模块重写，最多 2 次，仍失败则降级交付并告警。
 - 世界红线会注入 Framework / Filler / Script / Guardian 的系统提示词。
@@ -515,7 +517,7 @@ PlannerAI 不再从写死的模板里二选一，而是输出一份「Agent 顺�
 MADNE_DYNAMIC_CHAIN=1        # 0 = 强制使用静态模板
 MADNE_MAX_PLAN_STEPS=8       # 单次规划的最大步骤数
 MADNE_PLAN_REPAIR_LIMIT=1    # 每个 Agent 的运行期修复次数
-MADNE_DB_PATH=               # 可选，自定义 SQLite 文件路径
+MADNE_DB_PATH=               # 可选，自定义存档目录（一会话一个 .db 文件）
 ```
 
 ## 两层选项预取
@@ -532,7 +534,9 @@ CLI 使用 `--prefetch/--no-prefetch`，桌面界面使用“预取两层选项�
 
 ## 产物位置
 
-状态统一存放在 SQLite 数据库 `runtime/madne.db`（共 11 张应用表）：
+**一个会话一个存档**：每个会话的状态落在独立 SQLite 文件
+`runtime/saves/<session_id>.db`（共 11 张应用表），互不影响，
+可单独备份、拷贝或删除；CLI 可用 `madne saves` 列出全部存档。
 
 | 表 | 内容 |
 |---|---|
@@ -550,14 +554,17 @@ CLI 使用 `--prefetch/--no-prefetch`，桌面界面使用“预取两层选项�
 
 ```text
 runtime/
-├── madne.db                     # 所有可恢复状态（SQLite）
+├── saves/
+│   └── <session_id>.db          # 该会话的独立存档（SQLite）
 └── sessions/<session_id>/
     ├── assets/cycle_001.png     # 场景插图
     └── cycles/cycle_001/
         └── output.json          # 导出的引擎 JSON（数据库为唯一事实来源）
 ```
 
-> 首次打开旧版本会话目录时会自动导入 `runlog.jsonl` / `npcs.json` /
+> 首次启用时会自动把旧版单库 `runtime/madne.db` 按会话拆成独立存档
+> （迁移成功后写入 `saves/.legacy-split`，不再重复执行）。
+> 首次打开旧版本会话目录时也会自动导入 `runlog.jsonl` / `npcs.json` /
 > `memory/*` / `choice_cache.json` / `cycles/*`，无需手工迁移。
 
 ## 当前实现范围

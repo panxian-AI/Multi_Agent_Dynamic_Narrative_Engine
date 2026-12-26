@@ -27,7 +27,7 @@ from madne.image import ImageRequest, create_image_client
 from madne.image.hunyuan import OpenAICompatImageGenerator
 from madne.llm import MockLLMClient, OpenAICompatClient, create_llm_client
 from madne.models import Branch, GameOutput, PlayerInput
-from madne.storage import SessionDatabase
+from madne.storage import SessionSaveStore
 from madne.user_config import (
     ApiConfig,
     DEFAULT_BASE_URL,
@@ -74,8 +74,19 @@ def _new_session_id() -> str:
     return f"desktop-{time.strftime('%Y%m%d-%H%M%S')}"
 
 
-def _database() -> SessionDatabase:
-    return SessionDatabase(DATA_DIR / "madne.db")
+def _database() -> SessionSaveStore:
+    """一会话一存档：每个会话独立落盘到 runtime/saves/<session>.db。
+
+    首次调用时把旧的单库 runtime/madne.db 按会话拆成独立存档，
+    这样老的会话在界面上仍能列出来/恢复。
+    """
+    legacy = DATA_DIR / "madne.db"
+    try:
+        return SessionSaveStore.open(
+            DATA_DIR / "saves", legacy if legacy.exists() else None
+        )
+    except Exception:  # 拆分失败不阻塞界面启动
+        return SessionSaveStore(DATA_DIR / "saves")
 
 
 def _unique_session_id() -> str:

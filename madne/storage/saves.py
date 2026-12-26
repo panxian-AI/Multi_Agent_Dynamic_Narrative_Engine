@@ -1,0 +1,374 @@
+"""按会话分档的存档库：一个会话一个独立 SQLite 存档文件。
+
+设计取舍：
+- 原先所有会话共用一个 ``runtime/madne.db``，按 ``session_id`` 做逻辑分区；
+  某个会话写入异常数据只能整体丢弃，也无法单独备份 / 拷贝 / 删除。
+- 现在每个会话落到 ``<root>/<session_id>.db``，互不影响；
+  对外接口与 :class:`SessionDatabase` 保持一致，调用方仍按 session_id 取数据。
+- 首次启用时可用 :meth:`split_legacy_database` 把旧的单库拆成多个存档（幂等）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from .database import SessionDatabase
+
+_SAFE_NAME = re.compile(r"[^\w.-]+", re.UNICODE)
+_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+# 需要按会话搬迁的表（schema_meta 属数据库自身元数据，不搬）
+_SESSION_TABLES = (
+    "sessions",
+    "contexts",
+    "plans",
+    "run_log",
+    "memory_events",
+    "compressed_memory",
+    "memory_meta",
+    "npcs",
+    "choice_cache",
+    "outputs",
+)
+
+
+class SessionSaveStore:
+    """把 :class:`SessionDatabase` 按 session_id 分派到独立存档文件。"""
+
+    def __init__(self, root: str | Path) -> None:
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._opened: dict[str, SessionDatabase] = {}
+
+    @classmethod
+    def open(
+        cls,
+        root: str | Path,
+        legacy_path: str | Path | None = None,
+    ) -> "SessionSaveStore":
+        """打开存档目录；给出旧单库路径时顺带做一次性拆分迁移。"""
+        store = cls(root)
+        if legacy_path is not None:
+            store.split_legacy_database(legacy_path)
+        return store
+
+    # ------------------------------------------------------------------ 路径
+    @staticmethod
+    def save_name(session_id: str) -> str:
+        """会话 ID -> 安全文件名（保留中文等 Unicode 字母）。
+
+        含路径分隔符、Windows 保留名、或首尾空白/点时会被改写，
+        此时追加短哈希，保证不同会话 ID 不会映射到同一个文件。
+        """
+        cleaned = _SAFE_NAME.sub("_", session_id).strip("._-") or "session"
+        stem = cleaned.split(".", 1)[0].upper()
+        unsafe = (
+            cleaned != session_id
+            or stem in _RESERVED_NAMES
+            or len(cleaned) > 120
+        )
+        if unsafe:
+            digest = hashlib.sha1(session_id.encode("utf-8")).hexdigest()[:8]
+            cleaned = f"{cleaned[:110]}-{digest}"
+        return f"{cleaned}.db"
+
+    def path_for(self, session_id: str) -> Path:
+        return self.root / self.save_name(session_id)
+
+    def archive_for(self, session_id: str) -> SessionDatabase:
+        """取得（必要时创建）某个会话的存档库。"""
+        database = self._opened.get(session_id)
+        if database is None:
+            database = SessionDatabase(self.path_for(session_id))
+            self._opened[session_id] = database
+        return database
+
+    # ------------------------------------------------------------------ 会话
+    def ensure_session(self, session_id: str, plan_mode: str = "") -> None:
+        self.archive_for(session_id).ensure_session(session_id, plan_mode)
+
+    def session_exists(self, session_id: str) -> bool:
+        if not self.path_for(session_id).exists():
+            return False
+        return self.archive_for(session_id).session_exists(session_id)
+
+    def session_cycle(self, session_id: str) -> int:
+        if not self.session_exists(session_id):
+            return 0
+        return self.archive_for(session_id).session_cycle(session_id)
+
+    def touch_session(
+        self,
+        session_id: str,
+        cycle: int,
+        plan_mode: str | None = None,
+    ) -> None:
+        self.archive_for(session_id).touch_session(session_id, cycle, plan_mode)
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        """汇总所有存档里的会话元数据，按最近更新排序。"""
+        sessions: list[dict[str, Any]] = []
+        for path in sorted(self.root.glob("*.db")):
+            if path.name.endswith("-wal") or path.name.endswith("-shm"):
+                continue
+            database = self._archive_of_file(path)
+            if database is None:
+                continue
+            try:
+                sessions.extend(database.list_sessions())
+            except sqlite3.DatabaseError:
+                continue
+        sessions.sort(
+            key=lambda item: str(item.get("updated_at", "")), reverse=True
+        )
+        return sessions
+
+    def delete_session(self, session_id: str) -> bool:
+        """删除某个会话的存档（连同 WAL 附属文件）。"""
+        path = self.path_for(session_id)
+        self._opened.pop(session_id, None)
+        removed = False
+        for candidate in (
+            path,
+            path.with_name(path.name + "-wal"),
+            path.with_name(path.name + "-shm"),
+        ):
+            if candidate.exists():
+                candidate.unlink()
+                removed = True
+        return removed
+
+    def _archive_of_file(self, path: Path) -> SessionDatabase | None:
+        """按文件反查存档实例（遍历用，损坏的存档跳过不影响其它会话）。"""
+        for database in self._opened.values():
+            if database.path == path:
+                return database
+        try:
+            return SessionDatabase(path)
+        except (OSError, sqlite3.DatabaseError):
+            return None
+
+    # ------------------------------------------------------------------ 上下文
+    def save_context(
+        self, snapshot: dict[str, Any], *, plan_mode: str = ""
+    ) -> None:
+        session_id = str(snapshot.get("session_id", ""))
+        if not session_id:
+            raise ValueError("ContextStore 快照缺少 session_id")
+        self.archive_for(session_id).save_context(snapshot, plan_mode=plan_mode)
+
+    def load_latest_context(self, session_id: str) -> dict[str, Any] | None:
+        if not self.session_exists(session_id):
+            return None
+        return self.archive_for(session_id).load_latest_context(session_id)
+
+    def load_context(self, session_id: str, cycle: int) -> dict[str, Any] | None:
+        if not self.session_exists(session_id):
+            return None
+        return self.archive_for(session_id).load_context(session_id, cycle)
+
+    def context_cycles(self, session_id: str) -> list[int]:
+        if not self.session_exists(session_id):
+            return []
+        return self.archive_for(session_id).context_cycles(session_id)
+
+    # ------------------------------------------------------------------ 计划
+    def save_plan(
+        self, session_id: str, cycle: int, payload: dict[str, Any]
+    ) -> None:
+        self.archive_for(session_id).save_plan(session_id, cycle, payload)
+
+    def load_plan(self, session_id: str, cycle: int) -> dict[str, Any] | None:
+        if not self.session_exists(session_id):
+            return None
+        return self.archive_for(session_id).load_plan(session_id, cycle)
+
+    def load_latest_plan(self, session_id: str) -> dict[str, Any] | None:
+        if not self.session_exists(session_id):
+            return None
+        return self.archive_for(session_id).load_latest_plan(session_id)
+
+    # ------------------------------------------------------------------ 运行日志
+    def save_run_log(self, session_id: str, entry: dict[str, Any]) -> None:
+        self.archive_for(session_id).save_run_log(session_id, entry)
+
+    def load_run_log(
+        self,
+        session_id: str,
+        cycle: int | None = None,
+    ) -> list[dict[str, Any]]:
+        if not self.session_exists(session_id):
+            return []
+        return self.archive_for(session_id).load_run_log(session_id, cycle)
+
+    # ------------------------------------------------------------------ 记忆
+    def append_memory_event(self, payload: dict[str, Any]) -> None:
+        session_id = str(payload.get("session_id", ""))
+        if not session_id:
+            raise ValueError("MemoryEvent 缺少 session_id")
+        self.archive_for(session_id).append_memory_event(payload)
+
+    def load_memory_events(
+        self,
+        session_id: str,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        if not self.session_exists(session_id):
+            return []
+        return self.archive_for(session_id).load_memory_events(session_id, limit)
+
+    def memory_event_count(self, session_id: str) -> int:
+        if not self.session_exists(session_id):
+            return 0
+        return self.archive_for(session_id).memory_event_count(session_id)
+
+    def save_compressed_memory(
+        self,
+        session_id: str,
+        payload: dict[str, Any],
+    ) -> None:
+        self.archive_for(session_id).save_compressed_memory(session_id, payload)
+
+    def load_compressed_memory(self, session_id: str) -> dict[str, Any] | None:
+        if not self.session_exists(session_id):
+            return None
+        return self.archive_for(session_id).load_compressed_memory(session_id)
+
+    def get_memory_meta(self, session_id: str) -> dict[str, Any]:
+        if not self.session_exists(session_id):
+            return {}
+        return self.archive_for(session_id).get_memory_meta(session_id)
+
+    def set_memory_meta(self, session_id: str, meta: dict[str, Any]) -> None:
+        self.archive_for(session_id).set_memory_meta(session_id, meta)
+
+    # ------------------------------------------------------------------ NPC
+    def save_npcs(self, session_id: str, profiles: list[dict[str, Any]]) -> None:
+        self.archive_for(session_id).save_npcs(session_id, profiles)
+
+    def load_npcs(self, session_id: str) -> list[dict[str, Any]]:
+        if not self.session_exists(session_id):
+            return []
+        return self.archive_for(session_id).load_npcs(session_id)
+
+    # ------------------------------------------------------------------ 选项缓存
+    def save_choice_cache(
+        self, session_id: str, payload: dict[str, Any]
+    ) -> None:
+        self.archive_for(session_id).save_choice_cache(session_id, payload)
+
+    def load_choice_cache(self, session_id: str) -> dict[str, Any] | None:
+        if not self.session_exists(session_id):
+            return None
+        return self.archive_for(session_id).load_choice_cache(session_id)
+
+    def clear_choice_cache(self, session_id: str) -> None:
+        if not self.session_exists(session_id):
+            return
+        self.archive_for(session_id).clear_choice_cache(session_id)
+
+    # ------------------------------------------------------------------ 输出
+    def save_output(
+        self, session_id: str, cycle: int, payload: dict[str, Any]
+    ) -> None:
+        self.archive_for(session_id).save_output(session_id, cycle, payload)
+
+    def load_output(self, session_id: str, cycle: int) -> dict[str, Any] | None:
+        if not self.session_exists(session_id):
+            return None
+        return self.archive_for(session_id).load_output(session_id, cycle)
+
+    # ------------------------------------------------------------------ 旧数据
+    def import_legacy_session(
+        self, session_id: str, session_dir: str | Path
+    ) -> bool:
+        """把旧版 ``sessions/<id>/*.json`` 导入该会话的独立存档。"""
+        return self.archive_for(session_id).import_legacy_session(
+            session_id, session_dir
+        )
+
+    def split_legacy_database(self, legacy_path: str | Path) -> list[str]:
+        """把旧的单文件数据库按会话拆成独立存档。
+
+        幂等：迁移成功后写入 ``.legacy-split`` 标记，之后不再重复执行，
+        避免用户删掉的会话被旧库“复活”。返回实际搬迁的 session_id 列表。
+        """
+        source = Path(legacy_path)
+        if not source.exists():
+            return []
+        if (self.root / ".legacy-split").exists():
+            return []
+        if source.parent.resolve() == self.root.resolve() and any(
+            path.resolve() == source.resolve() for path in self.root.glob("*.db")
+        ):
+            return []
+
+        try:
+            connection = sqlite3.connect(source)
+            connection.row_factory = sqlite3.Row
+            session_ids = [
+                str(row["session_id"])
+                for row in connection.execute(
+                    "SELECT session_id FROM sessions ORDER BY created_at"
+                ).fetchall()
+            ]
+            connection.close()
+        except sqlite3.DatabaseError:
+            return []
+
+        migrated: list[str] = []
+        for session_id in session_ids:
+            target = self.path_for(session_id)
+            if target.exists():
+                continue
+            if self._copy_session(source, session_id, target):
+                migrated.append(session_id)
+        (self.root / ".legacy-split").write_text(
+            f"split from {source.name}: {len(migrated)} sessions\n",
+            encoding="utf-8",
+        )
+        return migrated
+
+    @staticmethod
+    def _copy_session(source: Path, session_id: str, target: Path) -> bool:
+        """把单库中某个会话的所有行复制到独立存档。"""
+        SessionDatabase(target)  # 先建好表结构
+        connection = sqlite3.connect(target)
+        try:
+            connection.execute(
+                "ATTACH DATABASE ? AS legacy", (str(source),)
+            )
+            for table in _SESSION_TABLES:
+                connection.execute(
+                    f"INSERT OR IGNORE INTO main.{table} "
+                    f"SELECT * FROM legacy.{table} WHERE session_id = ?",
+                    (session_id,),
+                )
+            connection.commit()
+            return True
+        except sqlite3.DatabaseError:
+            connection.rollback()
+            try:
+                connection.close()
+            finally:
+                target.unlink(missing_ok=True)
+            return False
+        finally:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
+
+
+__all__ = ["SessionSaveStore"]
