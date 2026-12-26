@@ -23,3 +23,6 @@ sd_turbo.safetensors
 *.ckpt
 *.bin
 
+# 临时探针脚本（本地复核用，不入库）
+.probe/
+

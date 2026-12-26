@@ -556,41 +556,10 @@ def test_legacy_single_database_splits_per_session(tmp_path: Path):
     assert not store.session_exists("old-a")
 
 
-def test_one_save_file_per_session(tmp_path: Path):
-    """一会话一存档：不同会话各自落盘，互不干扰。"""
-    llm = MockLLMClient()
-    orchestrator = Orchestrator(llm=llm, settings=make_settings(tmp_path))
-
-    orchestrator.run_cycle(
-        PlayerInput(text=CYBERPUNK_INPUT, session_id="save-a")
-    )
-    orchestrator.run_cycle(
-        PlayerInput(text=CYBERPUNK_INPUT, session_id="save-b")
-    )
-
-    saves_dir = tmp_path / "saves"
-    files = sorted(path.name for path in saves_dir.glob("*.db"))
-    assert files == ["save-a.db", "save-b.db"]
-
-    # 两个存档各自只有自己的会话，不会串数据
-    store = database_for(tmp_path)
-    assert store.session_exists("save-a")
-    assert store.session_exists("save-b")
-    assert store.archive_for("save-a").load_run_log("save-b") == []
-    assert store.archive_for("save-a").list_sessions()[0]["session_id"] == "save-a"
-
-    # 删除一个存档不影响另一个
-    assert store.delete_session("save-a") is True
-    assert not store.session_exists("save-a")
-    assert store.session_exists("save-b")
-    assert store.archive_for("save-b").load_latest_context("save-b") is not None
-
-
-def test_legacy_single_database_splits_per_session(tmp_path: Path):
-    """旧的单库 madne.db 会按会话拆成独立存档，且只迁一次。"""
-    legacy = tmp_path / "madne.db"
+def _write_legacy_sessions(legacy: Path, session_ids: tuple[str, ...]) -> Path:
+    """构造一个含指定会话的旧版单库。"""
     database = SessionDatabase(legacy)
-    for session_id in ("old-a", "old-b"):
+    for session_id in session_ids:
         database.save_context(
             {
                 "format_version": 1,
@@ -611,18 +580,80 @@ def test_legacy_single_database_splits_per_session(tmp_path: Path):
                 "timestamp": "2026-01-01T00:00:00+00:00",
             },
         )
+    return legacy
 
-    store = SessionSaveStore(tmp_path / "saves")
+
+def test_legacy_split_does_not_skip_blocked_targets(tmp_path: Path):
+    """目标路径被目录占位时，不能当成“已迁移”而丢掉该会话。"""
+    legacy = _write_legacy_sessions(tmp_path / "madne.db", ("ok-a", "blocked-b"))
+    saves = tmp_path / "saves"
+    saves.mkdir()
+    (saves / "blocked-b.db").mkdir()  # 非法占位
+
+    store = SessionSaveStore(saves)
     migrated = store.split_legacy_database(legacy)
-    assert sorted(migrated) == ["old-a", "old-b"]
-    assert sorted(path.name for path in (tmp_path / "saves").glob("*.db")) == [
-        "old-a.db",
-        "old-b.db",
-    ]
-    assert store.load_run_log("old-a")[0]["agent"] == "world"
-    assert store.load_latest_context("old-b")["cycle"] == 1
 
-    # 迁移标记生效后不再重复拆（即使某个存档被删掉）
-    store.delete_session("old-a")
-    assert store.split_legacy_database(legacy) == []
-    assert not store.session_exists("old-a")
+    assert sorted(migrated) == ["blocked-b", "ok-a"]
+    assert store.session_exists("blocked-b")
+    assert store.load_run_log("blocked-b")[0]["agent"] == "world"
+    # 占位目录被挪走备份，不再挡住真正存档
+    assert (saves / "blocked-b.db.broken").is_dir()
+
+
+def test_legacy_split_repairs_corrupt_existing_save(tmp_path: Path):
+    """已存在的 0 字节/非 SQLite 残骸应被重建，而不是被判为已迁移。"""
+    legacy = _write_legacy_sessions(tmp_path / "madne.db", ("alpha", "beta"))
+    saves = tmp_path / "saves"
+    saves.mkdir()
+    (saves / "beta.db").write_bytes(b"not a database" * 8)
+
+    store = SessionSaveStore(saves)
+    migrated = store.split_legacy_database(legacy)
+
+    assert "beta" in migrated
+    assert store.session_exists("beta")
+    assert len(store.load_run_log("beta")) == 1
+
+
+def test_legacy_split_keeps_retrying_until_all_sessions_migrate(
+    tmp_path: Path, monkeypatch
+):
+    """只要有会话没迁成功就不写标记，下次启动能继续补迁。"""
+    legacy = _write_legacy_sessions(tmp_path / "madne.db", ("one", "two"))
+    store = SessionSaveStore(tmp_path / "saves")
+
+    real_copy = SessionSaveStore._copy_session
+
+    def flaky_copy(source, session_id, target):
+        if session_id == "two":
+            return False
+        return real_copy(source, session_id, target)
+
+    monkeypatch.setattr(
+        SessionSaveStore, "_copy_session", staticmethod(flaky_copy)
+    )
+    assert store.split_legacy_database(legacy) == ["one"]
+    assert not (tmp_path / "saves" / ".legacy-split").exists(), (
+        "有失败会话时不能写迁移标记，否则会永久丢失该会话"
+    )
+
+    # 恢复真实复制后重试，能补齐剩下的会话
+    monkeypatch.setattr(
+        SessionSaveStore, "_copy_session", staticmethod(real_copy)
+    )
+    assert store.split_legacy_database(legacy) == ["two"]
+    assert store.session_exists("two")
+    assert (tmp_path / "saves" / ".legacy-split").exists()
+
+
+def test_legacy_split_ignores_broken_legacy_database(tmp_path: Path):
+    """旧库本身损坏时不迁移、不写标记，也不抛异常。"""
+    broken = tmp_path / "madne.db"
+    broken.write_bytes(b"garbage" * 32)
+    store = SessionSaveStore.open(tmp_path / "saves", broken)
+
+    assert store.split_legacy_database(broken) == []
+    assert not (tmp_path / "saves" / ".legacy-split").exists()
+    assert list((tmp_path / "saves").glob("*.db")) == []
+
+

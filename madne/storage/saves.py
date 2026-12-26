@@ -301,8 +301,10 @@ class SessionSaveStore:
     def split_legacy_database(self, legacy_path: str | Path) -> list[str]:
         """把旧的单文件数据库按会话拆成独立存档。
 
-        幂等：迁移成功后写入 ``.legacy-split`` 标记，之后不再重复执行，
-        避免用户删掉的会话被旧库“复活”。返回实际搬迁的 session_id 列表。
+        幂等语义：只有在**所有**会话都确认已迁移（或无会话可迁）时才写
+        ``.legacy-split`` 标记；只要有一个会话复制失败，就不写标记，
+        下次启动继续补迁——避免把失败当成成功、永久丢掉某个会话。
+        已存在且可读的存档视为已迁移，不会重复写入或覆盖用户数据。
         """
         source = Path(legacy_path)
         if not source.exists():
@@ -328,22 +330,68 @@ class SessionSaveStore:
             return []
 
         migrated: list[str] = []
+        failed: list[str] = []
         for session_id in session_ids:
             target = self.path_for(session_id)
-            if target.exists():
+            if self._archive_looks_valid(target, session_id):
                 continue
+            if target.exists() and not target.is_file():
+                # 被目录等非文件占位（或损坏文件）：先挪开，再重新复制，
+                # 否则会被误判为“已有存档”而丢掉该会话。
+                backup = target.with_name(target.name + ".broken")
+                try:
+                    if target.is_dir():
+                        target.rename(backup)
+                    else:
+                        target.unlink()
+                except OSError:
+                    failed.append(session_id)
+                    continue
             if self._copy_session(source, session_id, target):
                 migrated.append(session_id)
-        (self.root / ".legacy-split").write_text(
-            f"split from {source.name}: {len(migrated)} sessions\n",
-            encoding="utf-8",
-        )
+            else:
+                failed.append(session_id)
+
+        # 有失败会话时不写标记，下次启动继续补迁。
+        if not failed:
+            (self.root / ".legacy-split").write_text(
+                f"split from {source.name}: {len(migrated)} sessions\n",
+                encoding="utf-8",
+            )
         return migrated
+
+    @staticmethod
+    def _archive_looks_valid(target: Path, session_id: str) -> bool:
+        """目标存档是否已经是一份可读的该会话存档。"""
+        if not target.exists() or not target.is_file():
+            return False
+        try:
+            connection = sqlite3.connect(target)
+            try:
+                row = connection.execute(
+                    "SELECT 1 FROM sessions WHERE session_id = ? LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                if row is None:
+                    return False
+                integrity = connection.execute(
+                    "PRAGMA integrity_check"
+                ).fetchone()
+                return bool(integrity and integrity[0] == "ok")
+            finally:
+                connection.close()
+        except sqlite3.DatabaseError:
+            return False
 
     @staticmethod
     def _copy_session(source: Path, session_id: str, target: Path) -> bool:
         """把单库中某个会话的所有行复制到独立存档。"""
-        SessionDatabase(target)  # 先建好表结构
+        try:
+            if target.exists() and not target.is_dir():
+                target.unlink()  # 空/损坏的旧文件必须先清掉，否则 ATTACH 后表已存在
+            SessionDatabase(target)  # 先建好表结构
+        except (OSError, sqlite3.DatabaseError):
+            return False
         connection = sqlite3.connect(target)
         try:
             connection.execute(
@@ -359,16 +407,9 @@ class SessionSaveStore:
             return True
         except sqlite3.DatabaseError:
             connection.rollback()
-            try:
-                connection.close()
-            finally:
-                target.unlink(missing_ok=True)
             return False
         finally:
-            try:
-                connection.close()
-            except sqlite3.Error:
-                pass
+            connection.close()
 
 
 __all__ = ["SessionSaveStore"]
