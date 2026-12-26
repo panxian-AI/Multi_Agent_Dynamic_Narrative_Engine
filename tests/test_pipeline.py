@@ -724,3 +724,59 @@ def test_existing_uppercase_archive_is_renamed_not_lost(tmp_path: Path):
     assert store.path_for("OldSession").exists()
 
 
+def test_escaped_names_use_reserved_prefix(tmp_path: Path):
+    """改写名必须带保留前缀 `~`，与无需改写的安全名分属不同命名空间。"""
+    # 未改写的名字不含 ~
+    for session_id in ("demo", "pfs-multi", "中文会话", "user_01"):
+        assert not SessionSaveStore.save_name(session_id).startswith("~")
+    # 需要改写的（大小写折叠变化、Windows 保留名）一律带 ~
+    for session_id in ("CaseA", "Demo", "CON", "a:b"):
+        assert SessionSaveStore.save_name(session_id).startswith("~")
+
+
+def test_hash_namespace_cannot_be_impersonated(tmp_path: Path):
+    """另一会话的 ID 恰好等于某改写名的去前缀小写形式时，不能撞到同一文件。"""
+    escaped = SessionSaveStore.save_name("CaseA")
+    mimic = escaped.removeprefix("~").removesuffix(".db").lower()
+    # 伪造的纯小写 ID 走原样命名，落在另一命名空间
+    assert not SessionSaveStore.save_name(mimic).startswith("~")
+
+    store = SessionSaveStore(tmp_path / "saves")
+    assert store.path_for("CaseA").resolve() != store.path_for(mimic).resolve()
+
+    legacy = _write_legacy_sessions(tmp_path / "madne.db", ("CaseA", mimic))
+    migrated = store.split_legacy_database(legacy)
+
+    assert sorted(migrated) == sorted(["CaseA", mimic])
+    assert store.session_exists("CaseA"), "CaseA 不能被伪造 ID 覆盖"
+    assert store.session_exists(mimic)
+    assert len(store.load_run_log("CaseA")) == 1
+    assert len(store.load_run_log(mimic)) == 1
+
+
+def test_previous_era_uppercase_archive_upgrades(tmp_path: Path):
+    """0ae03b4 时代落盘的改写名（无 ~ 前缀）也能升级为当前命名。"""
+    saves = tmp_path / "saves"
+    saves.mkdir()
+    old_name = SessionSaveStore._prefixed_save_name("BigCase")
+    database = SessionDatabase(saves / old_name)
+    database.ensure_session("BigCase")
+    database.save_context(
+        {
+            "format_version": 1,
+            "session_id": "BigCase",
+            "cycle": 2,
+            "completed_steps": [],
+            "warnings": [],
+            "data": {"era": "0ae03b4"},
+        }
+    )
+
+    store = SessionSaveStore(saves)
+    assert store.session_exists("BigCase")
+    context = store.load_latest_context("BigCase")
+    assert context is not None and context["data"]["era"] == "0ae03b4"
+    assert not (saves / old_name).exists()
+    assert store.path_for("BigCase").name == SessionSaveStore.save_name("BigCase")
+
+

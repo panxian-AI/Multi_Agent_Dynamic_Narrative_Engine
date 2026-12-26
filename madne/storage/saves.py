@@ -19,6 +19,9 @@ from typing import Any
 from .database import SessionDatabase
 
 _SAFE_NAME = re.compile(r"[^\w.-]+", re.UNICODE)
+# 改写名专用前缀：`~` 不在 [\w.-] 内，_sanitize() 会把它换成 `_`，
+# 所以未改写的安全名不可能以 `~` 开头，改写名与原始名两个命名空间不相交。
+_ESCAPED_PREFIX = "~"
 _RESERVED_NAMES = {
     "CON",
     "PRN",
@@ -87,16 +90,52 @@ class SessionSaveStore:
         return f"{cleaned}.db"
 
     @classmethod
+    def _prefixed_save_name(cls, session_id: str) -> str:
+        """0ae03b4 的命名规则（折叠大小写、无保留前缀），仅用于识别既有存档。"""
+        cleaned = cls._sanitize(session_id)
+        stem = cleaned.split(".", 1)[0].upper()
+        unsafe = (
+            cleaned != session_id
+            or stem in _RESERVED_NAMES
+            or len(cleaned) > 120
+            or cleaned != cleaned.casefold()
+        )
+        if unsafe:
+            cleaned = f"{cleaned[:110]}-{cls._hash_suffix(session_id)}"
+        return f"{cleaned}.db"
+
+    @classmethod
+    def legacy_names(cls, session_id: str) -> list[str]:
+        """历史命名规则算出的文件名（按新到旧），用于升级兼容识别。"""
+        names = [cls._prefixed_save_name(session_id), cls.legacy_save_name(session_id)]
+        out: list[str] = []
+        for name in names:
+            if name not in out:
+                out.append(name)
+        return out
+
+    @classmethod
     def save_name(cls, session_id: str) -> str:
         """会话 ID -> 安全文件名（保留中文等 Unicode 字母）。
 
         含路径分隔符、Windows 保留名、首尾空白/点、或**含有会被文件系统
-        忽略大小写后与其它 ID 相撞的字符**时改写并追加短哈希。
+        忽略大小写后与其它 ID 相撞的字符**时改写并追加短哈希，同时加上
+        保留前缀 ``~``。
 
-        为什么必须处理大小写：Windows / macOS 默认的 NTFS、APFS 大小写不敏感，
-        ``CaseA.db`` 与 ``casea.db`` 实际是同一个文件。若按原样命名，两个仅
-        大小写不同的会话会互相覆盖，且迁移仍报告两者都成功。
-        纯小写的 ID（绝大多数实际会话）命名保持不变，不影响已存在的存档。
+        两点必须一起做：
+
+        1. **大小写**：NTFS / APFS 默认大小写不敏感，``CaseA.db`` 与
+           ``casea.db`` 是同一个文件。若不处理，两个仅大小写不同的会话会
+           互相覆盖，而迁移仍报告两者都成功。
+        2. **命名空间隔离**：改写后的名字（如 ``CaseA-d4144f65``）本身
+           可能正好是一个纯小写会话 ID 的合法安全名（``casea-d4144f65``），
+           在大小写不敏感的盘上又会撞回同一个文件。因此改写名统一加前缀
+           ``~``——``_sanitize()`` 会剥掉首部的 ``._-``、并把 ``~`` 这类
+           非 ``\\w`` 字符替换成 ``_``，所以**未改写的安全名不可能以 ``~``
+           开头**，两个命名空间永不相交。
+
+        纯小写、纯中文的 ID（绝大多数实际会话）命名保持不变，
+        不影响已存在的存档。
         """
         cleaned = cls._sanitize(session_id)
         stem = cleaned.split(".", 1)[0].upper()
@@ -108,29 +147,31 @@ class SessionSaveStore:
             or cleaned != cleaned.casefold()
         )
         if unsafe:
-            cleaned = f"{cleaned[:110]}-{cls._hash_suffix(session_id)}"
+            return f"{_ESCAPED_PREFIX}{cleaned[:110]}-{cls._hash_suffix(session_id)}.db"
         return f"{cleaned}.db"
 
     def path_for(self, session_id: str) -> Path:
         """会话 ID -> 存档文件路径。
 
-        若新命名规则算出的文件不存在，但按旧规则命名的文件存在、且确实是
-        该会话的合法存档，就把旧文件改名成新名字（一次性、幂等）。
+        若新命名规则算出的文件不存在，但某个历史规则命名的文件存在、且
+        确实是该会话的合法存档，就把旧文件改名成新名字（一次性、幂等）。
         这样含大写字母的既有会话在升级后不会“消失”。
-        仅当旧文件内确实含该 session_id 时才改名——避免在大小写撞名的情况
-        下把别人的存档抢过来。
+        仅当旧文件内确实含该 session_id 时才改名——避免在撞名的情况下
+        把别人的存档抢过来。
         """
         path = self.root / self.save_name(session_id)
         if path.exists():
             return path
-        legacy = self.root / self.legacy_save_name(session_id)
-        if legacy.name == path.name or not legacy.exists():
-            return path
-        if not self._archive_looks_valid(legacy, session_id):
-            return path
-        try:
-            legacy.rename(path)
-        except OSError:
+        for name in self.legacy_names(session_id):
+            legacy = self.root / name
+            if name == path.name or not legacy.exists():
+                continue
+            if not self._archive_looks_valid(legacy, session_id):
+                continue
+            try:
+                legacy.rename(path)
+            except OSError:
+                return path
             return path
         return path
 
