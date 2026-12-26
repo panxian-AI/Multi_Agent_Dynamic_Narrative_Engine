@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from pathlib import Path
 
 from madne.config import Settings
@@ -655,5 +656,71 @@ def test_legacy_split_ignores_broken_legacy_database(tmp_path: Path):
     assert store.split_legacy_database(broken) == []
     assert not (tmp_path / "saves" / ".legacy-split").exists()
     assert list((tmp_path / "saves").glob("*.db")) == []
+
+
+def test_case_only_session_ids_do_not_collide(tmp_path: Path):
+    """仅大小写不同的会话不能落到同一个文件（Windows 盘大小写不敏感）。"""
+    legacy = _write_legacy_sessions(tmp_path / "madne.db", ("CaseA", "casea"))
+    store = SessionSaveStore(tmp_path / "saves")
+    migrated = store.split_legacy_database(legacy)
+
+    assert sorted(migrated) == ["CaseA", "casea"]
+    # 两个会话各自一份存档，内容都在
+    assert len(list((tmp_path / "saves").glob("*.db"))) == 2
+    assert store.session_exists("CaseA")
+    assert store.session_exists("casea")
+    assert store.load_latest_context("CaseA") is not None
+    assert store.load_latest_context("casea") is not None
+    assert store.path_for("CaseA").resolve() != store.path_for("casea").resolve()
+
+
+def test_save_name_keeps_plain_ids_stable():
+    """普通纯小写/中文会话的存档名保持不变，不影响既有存档。"""
+    for session_id in ("demo", "pfs-multi", "desktop-20261106-224112", "中文会话"):
+        assert SessionSaveStore.save_name(session_id) == f"{session_id}.db"
+
+
+def test_shallow_sqlite_is_not_treated_as_migrated(tmp_path: Path):
+    """只有 sessions 表、缺应用表的浅层库不能算“已迁移”，必须重迁。"""
+    legacy = _write_legacy_sessions(tmp_path / "madne.db", ("alpha",))
+    saves = tmp_path / "saves"
+    saves.mkdir()
+    shallow = saves / "alpha.db"
+    connection = sqlite3.connect(shallow)
+    connection.execute("CREATE TABLE sessions (session_id TEXT PRIMARY KEY)")
+    connection.execute("INSERT INTO sessions VALUES ('alpha')")
+    connection.commit()
+    connection.close()
+
+    assert SessionSaveStore._archive_looks_valid(shallow, "alpha") is False
+    store = SessionSaveStore(saves)
+    assert store.split_legacy_database(legacy) == ["alpha"]
+    assert len(store.load_run_log("alpha")) == 1
+
+
+def test_existing_uppercase_archive_is_renamed_not_lost(tmp_path: Path):
+    """升级前按原样大写落盘的存档，升级后不能被判为“会话不存在”。"""
+    saves = tmp_path / "saves"
+    saves.mkdir()
+    old = saves / "OldSession.db"
+    database = SessionDatabase(old)
+    database.ensure_session("OldSession")
+    database.save_context(
+        {
+            "format_version": 1,
+            "session_id": "OldSession",
+            "cycle": 3,
+            "completed_steps": [],
+            "warnings": [],
+            "data": {"keep": "yes"},
+        }
+    )
+
+    store = SessionSaveStore(saves)
+    assert store.session_exists("OldSession")
+    context = store.load_latest_context("OldSession")
+    assert context is not None and context["data"]["keep"] == "yes"
+    assert not old.exists(), "旧名文件应已改名为新规则"
+    assert store.path_for("OldSession").exists()
 
 

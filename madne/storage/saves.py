@@ -65,13 +65,17 @@ class SessionSaveStore:
 
     # ------------------------------------------------------------------ 路径
     @staticmethod
-    def save_name(session_id: str) -> str:
-        """会话 ID -> 安全文件名（保留中文等 Unicode 字母）。
+    def _sanitize(session_id: str) -> str:
+        return _SAFE_NAME.sub("_", session_id).strip("._-") or "session"
 
-        含路径分隔符、Windows 保留名、或首尾空白/点时会被改写，
-        此时追加短哈希，保证不同会话 ID 不会映射到同一个文件。
-        """
-        cleaned = _SAFE_NAME.sub("_", session_id).strip("._-") or "session"
+    @staticmethod
+    def _hash_suffix(session_id: str) -> str:
+        return hashlib.sha1(session_id.encode("utf-8")).hexdigest()[:8]
+
+    @classmethod
+    def legacy_save_name(cls, session_id: str) -> str:
+        """8b76a25 之前的命名规则（不折叠大小写），仅用于识别既有存档。"""
+        cleaned = cls._sanitize(session_id)
         stem = cleaned.split(".", 1)[0].upper()
         unsafe = (
             cleaned != session_id
@@ -79,12 +83,56 @@ class SessionSaveStore:
             or len(cleaned) > 120
         )
         if unsafe:
-            digest = hashlib.sha1(session_id.encode("utf-8")).hexdigest()[:8]
-            cleaned = f"{cleaned[:110]}-{digest}"
+            cleaned = f"{cleaned[:110]}-{cls._hash_suffix(session_id)}"
+        return f"{cleaned}.db"
+
+    @classmethod
+    def save_name(cls, session_id: str) -> str:
+        """会话 ID -> 安全文件名（保留中文等 Unicode 字母）。
+
+        含路径分隔符、Windows 保留名、首尾空白/点、或**含有会被文件系统
+        忽略大小写后与其它 ID 相撞的字符**时改写并追加短哈希。
+
+        为什么必须处理大小写：Windows / macOS 默认的 NTFS、APFS 大小写不敏感，
+        ``CaseA.db`` 与 ``casea.db`` 实际是同一个文件。若按原样命名，两个仅
+        大小写不同的会话会互相覆盖，且迁移仍报告两者都成功。
+        纯小写的 ID（绝大多数实际会话）命名保持不变，不影响已存在的存档。
+        """
+        cleaned = cls._sanitize(session_id)
+        stem = cleaned.split(".", 1)[0].upper()
+        unsafe = (
+            cleaned != session_id
+            or stem in _RESERVED_NAMES
+            or len(cleaned) > 120
+            # 大小写折叠后与原串不同 = 该名称在大小写不敏感的盘上有撞名风险
+            or cleaned != cleaned.casefold()
+        )
+        if unsafe:
+            cleaned = f"{cleaned[:110]}-{cls._hash_suffix(session_id)}"
         return f"{cleaned}.db"
 
     def path_for(self, session_id: str) -> Path:
-        return self.root / self.save_name(session_id)
+        """会话 ID -> 存档文件路径。
+
+        若新命名规则算出的文件不存在，但按旧规则命名的文件存在、且确实是
+        该会话的合法存档，就把旧文件改名成新名字（一次性、幂等）。
+        这样含大写字母的既有会话在升级后不会“消失”。
+        仅当旧文件内确实含该 session_id 时才改名——避免在大小写撞名的情况
+        下把别人的存档抢过来。
+        """
+        path = self.root / self.save_name(session_id)
+        if path.exists():
+            return path
+        legacy = self.root / self.legacy_save_name(session_id)
+        if legacy.name == path.name or not legacy.exists():
+            return path
+        if not self._archive_looks_valid(legacy, session_id):
+            return path
+        try:
+            legacy.rename(path)
+        except OSError:
+            return path
+        return path
 
     def archive_for(self, session_id: str) -> SessionDatabase:
         """取得（必要时创建）某个会话的存档库。"""
@@ -362,22 +410,47 @@ class SessionSaveStore:
 
     @staticmethod
     def _archive_looks_valid(target: Path, session_id: str) -> bool:
-        """目标存档是否已经是一份可读的该会话存档。"""
+        """目标存档是否已经是一份**完整可读**的该会话存档。
+
+        判据（全部满足才算已迁移，否则重迁，宁可重写也不误跳过）：
+        1. 是普通文件（目录/占位不算）
+        2. 可被 SQLite 打开，``integrity_check`` 为 ok
+        3. 有该 ``session_id`` 的 sessions 记录
+        4. 十张应用表齐全且存在该会话数据（防止"只有 sessions 表"的
+           浅层 SQLite 被当成合法存档而跳过迁移、永久不补）
+        """
         if not target.exists() or not target.is_file():
             return False
         try:
             connection = sqlite3.connect(target)
             try:
+                integrity = connection.execute(
+                    "PRAGMA integrity_check"
+                ).fetchone()
+                if not (integrity and integrity[0] == "ok"):
+                    return False
                 row = connection.execute(
                     "SELECT 1 FROM sessions WHERE session_id = ? LIMIT 1",
                     (session_id,),
                 ).fetchone()
                 if row is None:
                     return False
-                integrity = connection.execute(
-                    "PRAGMA integrity_check"
+                # 应用表必须齐全：缺表说明是残次存档，不能算已迁移。
+                present = {
+                    str(item[0])
+                    for item in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                missing = set(_SESSION_TABLES) - present
+                if missing:
+                    return False
+                # contexts 是该会话的核心数据；缺它说明会话内容根本没落进来。
+                context = connection.execute(
+                    "SELECT 1 FROM contexts WHERE session_id = ? LIMIT 1",
+                    (session_id,),
                 ).fetchone()
-                return bool(integrity and integrity[0] == "ok")
+                return context is not None
             finally:
                 connection.close()
         except sqlite3.DatabaseError:
