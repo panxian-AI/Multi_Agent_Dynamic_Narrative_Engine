@@ -689,7 +689,7 @@ class Orchestrator:
                 ),
             )
         )
-        compressed = runtime.memory.maybe_compress()
+        compressed = runtime.memory.maybe_compress(cycle=ctx.cycle)
         if compressed is not None:
             ctx.set("compressed_memory", compressed)
         if runtime.memory.last_error:

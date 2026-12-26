@@ -109,9 +109,105 @@ class MemorySystem:
             encoding="utf-8",
         )
 
-    def maybe_compress(self, force: bool = False) -> CompressedMemory | None:
-        """每 N 个事件（或 force）触发一次压缩，并合并历史压缩记忆。"""
+    # 真实模型偶尔变更字段名或加一层包装，这里做常见别名归一化。
+    _ALIASES = {
+        "player_preferences": (
+            "player_preferences",
+            "preferences",
+            "player_preference",
+            "preference",
+        ),
+        "unresolved_hooks": (
+            "unresolved_hooks",
+            "unresolved_plot_threads",
+            "unresolved_plot_hooks",
+            "unresolved_hook",
+            "open_threads",
+            "plot_threads",
+        ),
+        "relationship_changes": (
+            "relationship_changes",
+            "character_relationship_changes",
+            "relationships_change",
+            "relationship_change",
+            "relationships",
+        ),
+        "long_term_goals": (
+            "long_term_goals",
+            "player_long_term_goals",
+            "long_term_goal",
+            "goals",
+        ),
+    }
+
+    @classmethod
+    def _normalize_compressed(cls, payload: object) -> dict:
+        """把模型返回的常见变体归一化为 CompressedMemory 的顶层字段。"""
+        if not isinstance(payload, dict):
+            return {}
+
+        # 模型可能把结果套一层：{"type":"json_object","compressed_memory":{...}}
+        for wrapper in ("compressed_memory", "memory", "data", "result"):
+            nested = payload.get(wrapper)
+            if isinstance(nested, dict):
+                payload = nested
+                break
+
+        normalized: dict[str, object] = {}
+        for canonical, aliases in cls._ALIASES.items():
+            for alias in aliases:
+                value = payload.get(alias)
+                if isinstance(value, list):
+                    normalized[canonical] = [
+                        str(item).strip()
+                        for item in value
+                        if str(item).strip()
+                    ]
+                    break
+        if payload.get("session_id"):
+            normalized["session_id"] = str(payload["session_id"])
+        return normalized
+
+    @staticmethod
+    def _is_empty(memory: CompressedMemory) -> bool:
+        return not (
+            memory.player_preferences
+            or memory.unresolved_hooks
+            or memory.relationship_changes
+            or memory.long_term_goals
+        )
+
+    def _report(self, status: str, detail: str, cycle: int = 0) -> None:
+        """压缩事件写入 run_log，便于在 SQLite 中核查。"""
+        if self.database is None or not self.session_id:
+            return
+        from ..engine.run_log import RunLog  # 延迟导入，避免循环依赖
+
+        try:
+            RunLog(database=self.database, session_id=self.session_id).record(
+                cycle=cycle,
+                step_id="memory_compress",
+                agent="memory_compress",
+                status=status,
+                attempt=1,
+                tokens_used=0,
+                duration_ms=0,
+                error=detail if status != "success" else None,
+                detail=detail,
+            )
+        except Exception:  # 记录失败不影响主流程
+            pass
+
+    def maybe_compress(
+        self, force: bool = False, cycle: int | None = None
+    ) -> CompressedMemory | None:
+        """每 N 个事件（或 force）触发一次压缩，并合并历史压缩记忆。
+
+        校验失败时自动纠错重试；全部尝试仍失败或结果四类全空时，
+        不推进水位、不覆盖历史压缩记忆，并把原因写入 run_log 与 last_error。
+        """
         self.last_error = None
+        report_cycle = cycle if cycle is not None else 0
         count = self.event_count()
         if count == 0:
             return self.load_compressed()
@@ -124,21 +220,51 @@ class MemorySystem:
         event_text = "\n".join(
             event.model_dump_json() for event in events
         )
-        prompt = (
+        schema_json = json.dumps(
+            CompressedMemory.model_json_schema(), ensure_ascii=False
+        )
+        base_prompt = (
             "【近期事件流】\n"
             f"{event_text}\n\n"
-            "请提炼 CompressedMemory；session_id 可留空。"
+            "请提炼 CompressedMemory；session_id 可留空。\n\n"
+            "【输出 JSON Schema】\n"
+            f"{schema_json}\n\n"
+            "只输出一个 JSON 对象，顶层字段必须是 session_id、"
+            "player_preferences、unresolved_hooks、relationship_changes、"
+            "long_term_goals；不要改名、不要加包装层。"
         )
 
-        try:
-            raw = self.llm.complete(
-                prompt,
-                system=MEMORY_COMPRESSION_SYSTEM,
-                json_schema=CompressedMemory.model_json_schema(),
-            )
-            fresh = CompressedMemory.model_validate_json(extract_json(raw))
-        except Exception as exc:  # 压缩失败不应中断叙事主流程
-            self.last_error = f"记忆压缩失败: {exc}"
+        prompt = base_prompt
+        fresh: CompressedMemory | None = None
+        last_exc: Exception | None = None
+        for _ in range(3):
+            try:
+                raw = self.llm.complete(
+                    prompt,
+                    system=MEMORY_COMPRESSION_SYSTEM,
+                    json_schema=CompressedMemory.model_json_schema(),
+                )
+                payload = json.loads(extract_json(raw))
+                normalized = self._normalize_compressed(payload)
+                fresh = CompressedMemory.model_validate(normalized)
+                last_exc = None
+                break
+            except (ValueError, ValidationError, KeyError, TypeError) as exc:
+                last_exc = exc
+                prompt = (
+                    base_prompt
+                    + f"\n\n【解析失败】\n上一次输出未通过校验：{exc}\n"
+                    "请按上面的字段名修正后重新输出完整 JSON。"
+                )
+
+        if fresh is None:
+            self.last_error = f"记忆压缩失败: {last_exc}"
+            self._report("failed", self.last_error, report_cycle)
+            return self.load_compressed()
+
+        if self._is_empty(fresh):
+            self.last_error = "记忆压缩结果为空（四类列表均无内容），已拒绝推进水位"
+            self._report("empty", self.last_error, report_cycle)
             return self.load_compressed()
 
         previous = self.load_compressed() or CompressedMemory(
@@ -147,6 +273,14 @@ class MemorySystem:
         merged = self.merge(previous, fresh)
         self.save_compressed(merged)
         self._save_meta({"last_compressed_event_count": count})
+        self._report(
+            "success",
+            f"记忆压缩成功：偏好 {len(fresh.player_preferences)} 条、"
+            f"伏笔 {len(fresh.unresolved_hooks)} 条、"
+            f"关系 {len(fresh.relationship_changes)} 条、"
+            f"目标 {len(fresh.long_term_goals)} 条",
+            report_cycle,
+        )
         return merged
 
     def merge(
@@ -172,11 +306,32 @@ class MemorySystem:
 
     @staticmethod
     def _merge_lists(primary: Iterable[str], secondary: Iterable[str]) -> list[str]:
+        """合并新旧列表：精确去重，并抑制「同一句话换种说法」的近似重复。"""
         merged: list[str] = []
+        seen_exact: set[str] = set()
+        seen_compressed: set[str] = set()
         for item in [*primary, *secondary]:
-            if item and item not in merged:
-                merged.append(item)
+            if not item:
+                continue
+            key = item.strip()
+            if key in seen_exact:
+                continue
+            compact = MemorySystem._compact(key)
+            if compact in seen_compressed:
+                continue
+            seen_exact.add(key)
+            seen_compressed.add(compact)
+            merged.append(key)
         return merged
+
+    @staticmethod
+    def _compact(text: str) -> str:
+        """去掉标点与空格，用于近似重复判断。"""
+        return "".join(
+            ch
+            for ch in text
+            if ch.isalnum() or "\u4e00" <= ch <= "\u9fff"
+        )
 
     def _load_meta(self) -> dict:
         if self.database is not None and self.session_id:

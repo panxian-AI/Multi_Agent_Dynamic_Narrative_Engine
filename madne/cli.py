@@ -13,6 +13,7 @@ from .config import Settings
 from .engine.context_store import ContextStore
 from .engine.orchestrator import Orchestrator
 from .engine.run_log import RunLogEntry
+from .exceptions import MADNEError
 from .hf_env import DEFAULT_HF_MIRROR
 from .image import (
     ImageRequest,
@@ -247,7 +248,11 @@ def resume(
         on_event=_print_progress,
         settings=settings,
     )
-    output = orchestrator.resume(session)
+    try:
+        output = orchestrator.resume(session)
+    except MADNEError as exc:
+        typer.echo(f"无法恢复会话 {session}：{exc}", err=True)
+        raise typer.Exit(code=1) from exc
     typer.echo(f"已从会话 {session} 的断点恢复。")
     _echo_output(0, output, orchestrator.output_path_for(session))
 

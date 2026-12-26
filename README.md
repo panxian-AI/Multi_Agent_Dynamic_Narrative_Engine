@@ -532,17 +532,19 @@ CLI 使用 `--prefetch/--no-prefetch`，桌面界面使用“预取两层选项�
 
 ## 产物位置
 
-状态统一存放在 SQLite 数据库 `runtime/madne.db`：
+状态统一存放在 SQLite 数据库 `runtime/madne.db`（共 11 张应用表）：
 
 | 表 | 内容 |
 |---|---|
 | `sessions` | 会话元数据、当前回合、计划模式 |
 | `contexts` / `plans` | 每回合可恢复上下文与动态计划链 |
-| `run_log` | 全流程步骤日志（含动态链修复记录） |
+| `run_log` | 全流程步骤日志（含动态链修复记录与记忆压缩事件） |
 | `memory_events` / `compressed_memory` | 完整记忆事件流与压缩记忆 |
+| `memory_meta` | 记忆压缩水位等元数据 |
 | `npcs` | NPC 档案与 traits |
 | `choice_cache` | 两层选项预取缓存 |
 | `outputs` | 每回合 `GameOutput` |
+| `schema_meta` | 数据库模式版本元数据 |
 
 媒体与导出文件仍保留在文件系统，便于 GUI / 游戏引擎直接读取：
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from ..exceptions import AgentOutputError
 from ..models import DialogueScript, NPCProfile, SceneOutline, WorldBible
 from .base import BaseAgent
@@ -84,4 +86,70 @@ class ScriptAI(BaseAgent):
                 raise AgentOutputError(
                     f"ScriptAI 连续两次输出未登记的 speaker: {remaining}"
                 )
+        script = self._apply_style_fixes(script, prompt, extra)
         return script
+
+    # ------------------------------------------------------------------
+    # 终稿体例硬校验（GAP-06 已观测问题：动作旁白混入台词、英文 trait 词泄露、
+    # emotion 字段语言风格混用）。命中后给出可执行修订要求，触发一次重写。
+    # ------------------------------------------------------------------
+    _TRAIT_TOKEN_HINTS = (
+        "curiosity",
+        "loyalty",
+        "ambition",
+        "suspicion",
+        "aggression",
+        "empathy",
+        "honesty",
+        "cautious",
+        "stoic",
+        "optimism",
+    )
+
+    @classmethod
+    def _style_issue_report(cls, script: DialogueScript) -> list[str]:
+        """返回需要修正的体例问题列表；空列表表示通过。"""
+        issues: list[str] = []
+        for index, line in enumerate(script.lines, start=1):
+            text = line.text.strip()
+            # 动作旁白混入台词：台词里带括号/星号/方括号的舞台指示
+            if re.search(r"[（(【\[]|[）)】\]]|\*\*?", text):
+                issues.append(
+                    f"第 {index} 句 text 疑似混入动作/舞台指示，请只保留角色说出口的话：{text[:40]}"
+                )
+            # 英文 trait 词泄露到中文台词
+            if re.search(r"[A-Za-z]{4,}", text) and re.search(r"[\u4e00-\u9fff]", text):
+                lowered = text.lower()
+                if any(hint in lowered for hint in cls._TRAIT_TOKEN_HINTS):
+                    issues.append(
+                        f"第 {index} 句 text 混入英文特质词，请改写为中文口语：{text[:40]}"
+                    )
+            # emotion 字段应为中文短词；出现英文即体例不一致
+            emotion = (line.emotion or "").strip()
+            if emotion and re.search(r"[A-Za-z]{3,}", emotion):
+                issues.append(
+                    f"第 {index} 句 emotion 使用了英文（{emotion[:20]}），请改为中文短词"
+                )
+        return issues
+
+    def _apply_style_fixes(
+        self,
+        script: DialogueScript,
+        prompt: str,
+        extra: str | None,
+    ) -> DialogueScript:
+        issues = self._style_issue_report(script)
+        if not issues:
+            return script
+        feedback = "；".join(issues[:6])
+        corrective_prompt = (
+            prompt
+            + f"\n\n【硬性纠正】\n上一次输出存在体例问题：{feedback}。"
+            "请保持剧情与台词内容不变，只修正这些体例问题后重新输出完整 JSON。"
+        )
+        return self._complete_json(
+            corrective_prompt,
+            DialogueScript,
+            extra_system=extra,
+            retries=0,
+        )
